@@ -554,6 +554,22 @@ async function initUser() {
   // откуда заходит человек: Telegram или приложение (APP)
   db.ref('users/' + uid + '/platforms/' + (window.SWW_APP ? 'app' : 'tg')).set(Date.now()).catch(() => {});
 
+  // время последнего открытия бесплатных кейсов хранится на сервере: вход с нового телефона/в приложении не сбрасывает ожидание
+  db.ref('users/' + uid + '/caseLast').on('value', s => {
+    const v = s.val() || {};
+    ['coupon', 'coin'].forEach(t => {
+      const server = Number(v[t] || 0);
+      const local = caseLastOpen[t] || 0;
+      if (server > local) {
+        caseLastOpen[t] = server;
+        try { localStorage.setItem(`sww_case_${t}_last`, String(server)); } catch (_) {}
+      } else if (local > server && local > 0) {
+        db.ref('users/' + uid + '/caseLast/' + t).set(local).catch(() => {});   // переносим старую локальную отметку на сервер
+      }
+    });
+    try { updateCaseTimers(); } catch (_) {}
+  });
+
   db.ref('users/' + uid + '/cashbackBoost').on('value', s => {
     cashbackBoost = s.val() || null;
     renderBoostBar();
@@ -2613,6 +2629,16 @@ async function openCase(type, paid) {
     if (!ok) { caseOpening[type] = false; toast('❌ Не удалось использовать бонусный кейс', '❌'); updateCaseTimers(); return; }
   }
 
+  // Бесплатное открытие: ожидание проверяем и ставим на сервере (нельзя обойти новым телефоном или входом в приложение)
+  if (!user.isAdmin && !useBonus && !paid) {
+    let okFree = false;
+    try {
+      const r = await db.ref('users/' + user.id + '/caseLast/' + type).transaction(cur => (cur && Date.now() - cur < cooldown) ? undefined : Date.now());
+      okFree = r.committed;
+    } catch (e) { okFree = false; }
+    if (!okFree) { caseOpening[type] = false; toast('⏳ Этот кейс уже открывали, подождите', '⏳'); updateCaseTimers(); return; }
+  }
+
   const btn = document.getElementById(`btn-${type}`);
   if (btn) { btn.disabled = true; btn.textContent = '🎁 Открываем...'; }
   const buyBtn = document.getElementById(`buy-${type}`);
@@ -2695,7 +2721,7 @@ async function openCase(type, paid) {
         } catch (e2) {}
       }
       else if (useBonus) { try { await db.ref('users/' + user.id + '/bonusCases/' + type).transaction(cur => (cur || 0) + 1); } catch (e2) {} }
-      else if (!user.isAdmin) { caseLastOpen[type] = prevLast; localStorage.setItem(`sww_case_${type}_last`, String(prevLast)); }
+      else if (!user.isAdmin) { caseLastOpen[type] = prevLast; localStorage.setItem(`sww_case_${type}_last`, String(prevLast)); try { await db.ref('users/' + user.id + '/caseLast/' + type).set(prevLast || null); } catch (_) {} }
       toast('❌ Не удалось выдать приз: ' + String((e && (e.code || e.message)) || e).slice(0, 80), '❌');
       updateCaseTimers();
     }
@@ -2833,6 +2859,11 @@ function renderProfile() {
       </button>
 
       ${!window.SWW_APP ? `
+        <button class="menu-item" onclick="openAppDownload()">
+          <div class="menu-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12M7 11l5 5 5-5"/><path d="M5 21h14"/></svg></div>
+          <div class="menu-text"><div class="title">Скачать приложение</div><div class="sub">Android · iPhone</div></div>
+          <span class="menu-arrow">›</span>
+        </button>
         <button class="menu-item" onclick="openAppCodeEntry()">
           <div class="menu-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/></svg></div>
           <div class="menu-text"><div class="title">Вход в приложение</div><div class="sub">SWWAPP · ввести код</div></div>
@@ -4313,6 +4344,7 @@ function showGate(mode) {
       <p style="opacity:.8;font-size:14px;margin-bottom:16px;text-align:left;">${/iphone|ipad|ipod/i.test(navigator.userAgent)
         ? '1. Откройте эту страницу в <b>Safari</b><br>2. Нажмите <b>Поделиться</b> (квадрат со стрелкой)<br>3. <b>«На экран “Домой”»</b><br>4. Запустите значок SWWAPP и войдите по коду'
         : '1. В Chrome нажмите <b>⋮</b> (меню)<br>2. <b>«Установить приложение»</b> или «Добавить на главный экран»<br>3. Запустите значок SWWAPP и войдите по коду'}</p>
+      ${/iphone|ipad|ipod/i.test(navigator.userAgent) ? `<a href="SWWAPP.mobileconfig" class="btn btn-block" style="display:block;margin-bottom:6px;padding:12px;border-radius:14px;text-decoration:none;background:var(--card);border:1px solid var(--border);color:inherit;">⬇️ Скачать профиль установки</a><p style="opacity:.5;font-size:11px;margin-bottom:14px;">После загрузки: Настройки → «Профиль загружен» → Установить</p>` : ''}
       <p style="opacity:.55;font-size:12px;margin-bottom:12px;">Или откройте магазин в Telegram:</p>
       <a href="${botUrl}" class="btn btn-primary" style="display:inline-block;padding:12px 22px;border-radius:14px;text-decoration:none;">Открыть в Telegram</a>
     </div>` : `
@@ -4761,6 +4793,15 @@ function faqTopics() {
       'Заполните имя, телефон, username и способ оплаты, затем нажмите <b>«✅ Оформить заказ»</b>.',
       'Мы получим заказ и свяжемся с вами. Статус виден в <b>Профиль → Мои заказы</b>.'
     ], actions: [{ t: '🛍 Открыть каталог', js: "faqGoPage('catalog')" }, { t: '🛒 Перейти к заказу', js: "faqGoPage('order')" }] },
+    { id: 'app', icon: '📲', name: 'Приложение и вход в аккаунт', sub: 'Установка SWWAPP и вход по коду', steps: [
+      'Откройте <b>Профиль → «Скачать приложение»</b> и выберите свой телефон.',
+      '<b>Android:</b> скачайте файл <b>SWWAPP.apk</b>, откройте его и разрешите установку из этого источника.',
+      '<b>iPhone:</b> нажмите «Установить профиль», разрешите загрузку, затем <b>Настройки → «Профиль загружен» → Установить</b>. Значок SWWAPP появится на экране «Домой».',
+      'Запустите SWWAPP: на экране входа будет <b>код вида XXXX-XXXX</b>.',
+      'В Telegram откройте магазин: <b>Профиль → «Вход в приложение»</b> и введите этот код.',
+      'Вернитесь в SWWAPP: вход произойдёт сам, дальше приложение вас запомнит. Баланс, монеты и заказы те же, что в Telegram.',
+      'Выйти из аккаунта можно в приложении: <b>Профиль → «Выйти из аккаунта»</b>.'
+    ], actions: [{ t: '📲 Скачать приложение', js: 'openAppDownload()' }] },
     { id: 'find', icon: '🔍', name: 'Как найти товар', sub: 'Категории и поиск', steps: [
       'На вкладке <b>«Каталог»</b> товары разложены по категориям, нажмите на нужную.',
       'Внутри категории есть строка <b>🔍 Поиск</b>: начните вводить название.',
@@ -5315,4 +5356,44 @@ function showUserNotifs(items) {
     const LN = window.Capacitor?.Plugins?.LocalNotifications;
     if (LN) LN.schedule({ notifications: items.slice(0, 5).map((i, n) => ({ id: Math.floor((Date.now() + n) % 2147483000), title: i.icon + ' ' + i.title, body: i.text, sound: 'default' })) });
   } catch (_) {}
+}
+
+
+/* =========================================================
+   СКАЧАТЬ ПРИЛОЖЕНИЕ (Android: APK, iPhone: профиль)
+   Файлы SWWAPP.apk и SWWAPP.mobileconfig лежат рядом с index.html на сайте.
+   ========================================================= */
+function appFileUrl(name) { return new URL(name, location.href).href; }
+function appDownload(kind) {
+  const url = appFileUrl(kind === 'apk' ? 'SWWAPP.apk' : 'SWWAPP.mobileconfig');
+  // из Telegram файлы нужно открывать во внешнем браузере (на iPhone профиль ставится только из Safari)
+  try { window.Telegram.WebApp.openLink(url); return; } catch (_) {}
+  window.open(url, '_blank');
+}
+function openAppDownload() {
+  const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent);
+  const card = (icon, title, sub, steps, btn, kind) => `
+    <div class="order-card" style="margin-bottom:12px;">
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;">
+        <div style="font-size:30px;">${icon}</div>
+        <div><div style="font-weight:800;font-size:16px;">${title}</div><div style="font-size:12px;opacity:.6;">${sub}</div></div>
+      </div>
+      <ol style="margin:0 0 12px 18px;padding:0;font-size:13px;line-height:1.55;opacity:.9;">${steps.map(t => `<li>${t}</li>`).join('')}</ol>
+      <button class="btn btn-primary btn-block" onclick="appDownload('${kind}')">${btn}</button>
+    </div>`;
+  const android = card('🤖', 'Android', 'Файл приложения .apk', [
+    'Нажмите кнопку: файл откроется в браузере и скачается.',
+    'Откройте скачанный <b>SWWAPP.apk</b>.',
+    'Если телефон спросит, <b>разрешите установку из этого источника</b>. Предупреждение Play Protect можно пропустить («Всё равно установить»).',
+    'Запустите SWWAPP и войдите по коду (Профиль → «Вход в приложение»).'
+  ], '⬇️ Скачать APK', 'apk');
+  const ios = card('🍎', 'iPhone', 'Установка профилем', [
+    'Нажмите кнопку: страница откроется в <b>Safari</b>, нажмите «Разрешить».',
+    'Откройте <b>Настройки → «Профиль загружен»</b> и нажмите «Установить».',
+    'Значок SWWAPP появится на экране «Домой».',
+    'Запустите SWWAPP и войдите по коду (Профиль → «Вход в приложение»).'
+  ], '⬇️ Установить профиль', 'profile');
+  const el = document.getElementById('appDlContent');
+  if (el) el.innerHTML = (isIos ? ios + android : android + ios) + '<div style="font-size:12px;opacity:.55;text-align:center;">Профиль без платной подписи показывает пометку «Не подписан», это нормально.</div>';
+  openOverlay('appDlOverlay');
 }
